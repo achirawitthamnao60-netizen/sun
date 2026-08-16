@@ -88,6 +88,343 @@ def get_character_name(user_id: int, fallback_name: str) -> str:
         return entry["character_name"]
     return fallback_name
 
+
+# ===== ROLE APPLICATION / VERIFICATION SYSTEM =====
+# Lets an admin (or the bot owner) build an "introduce yourself" panel:
+#   1) /setup_apply -> opens a modal where the admin sets the panel title,
+#      description, up to 5 questions, and the label on the apply button
+#      (an image can also be attached as a command parameter).
+#   2) The bot posts that panel with an "apply" button in the chosen channel.
+#   3) Any member can click the button -> gets a modal with the admin's
+#      questions -> submitting posts a review embed (with an approve/reject
+#      button pair) either in the same channel or a dedicated review channel.
+#   4) Only the bot owner, server admins, or members holding the configured
+#      "approver_role" can press Approve/Reject. Anyone else gets refused.
+#      Approving grants the configured role to the applicant.
+APPLY_PANELS_FILE = "apply_panels.json"
+PENDING_APPLICATIONS_FILE = "pending_applications.json"
+
+
+def load_apply_panels() -> dict:
+    if os.path.exists(APPLY_PANELS_FILE):
+        with open(APPLY_PANELS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_apply_panels(data: dict):
+    with open(APPLY_PANELS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def load_pending_applications() -> dict:
+    if os.path.exists(PENDING_APPLICATIONS_FILE):
+        with open(PENDING_APPLICATIONS_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+def save_pending_applications(data: dict):
+    with open(PENDING_APPLICATIONS_FILE, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+apply_panels: dict = load_apply_panels()
+pending_applications: dict = load_pending_applications()
+
+
+def can_manage_applications(user: discord.Member) -> bool:
+    """เฉพาะเจ้าของบอท (OWNER_IDS) หรือแอดมินเซิร์ฟเวอร์ (Administrator) เท่านั้น
+    ที่สร้าง/ลบฟอร์มสมัครรับบทบาทได้"""
+    if user.id in OWNER_IDS:
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    return bool(perms and perms.administrator)
+
+
+def can_approve_application(user: discord.Member, panel: dict | None) -> bool:
+    """ใครกดปุ่มอนุมัติ/ปฏิเสธได้บ้าง: เจ้าของบอท, แอดมินเซิร์ฟเวอร์ (Administrator),
+    หรือสมาชิกที่มี approver_role ตามที่กำหนดไว้ตอนสร้างฟอร์ม (ถ้ามีการระบุไว้)
+    ผู้ใช้อื่นๆ ที่ไม่เข้าเงื่อนไขนี้จะกดปุ่มไม่ได้เลย"""
+    if user.id in OWNER_IDS:
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    if perms and perms.administrator:
+        return True
+    approver_role_id = panel.get("approver_role_id") if panel else None
+    if approver_role_id:
+        return any(r.id == approver_role_id for r in getattr(user, "roles", []))
+    return False
+
+
+class ApplicationModal(discord.ui.Modal):
+    """ฟอร์มคำถามที่ผู้ใช้กรอกตอนกดปุ่มสมัคร (คำถามถูกสร้างแบบไดนามิกตามที่แอดมินตั้งไว้)."""
+
+    def __init__(self, panel_id: str, questions: list[str]):
+        super().__init__(title="ยืนยันตัวตน", timeout=600)
+        self.panel_id = panel_id
+        self.question_inputs: list[discord.ui.TextInput] = []
+        for i, q in enumerate(questions[:5]):
+            label = q.strip()[:45] if q.strip() else f"คำถามที่ {i + 1}"
+            ti = discord.ui.TextInput(
+                label=label,
+                placeholder="พิมพ์คำตอบของคุณ...",
+                required=True,
+                max_length=300,
+            )
+            self.question_inputs.append(ti)
+            self.add_item(ti)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        panel = apply_panels.get(self.panel_id)
+        if not panel:
+            return await interaction.response.send_message(
+                "❌ ฟอร์มนี้ถูกลบไปแล้ว ไม่สามารถส่งใบสมัครได้", ephemeral=True
+            )
+
+        submission_id = f"{interaction.user.id}-{int(time.time())}"
+        answers = [
+            {"question": ti.label, "answer": ti.value.strip()}
+            for ti in self.question_inputs
+        ]
+
+        embed = discord.Embed(
+            title=f"📋 ใบสมัครจาก {interaction.user.display_name}",
+            description="รอการตรวจสอบจากแอดมิน ⏳",
+            color=discord.Color.blurple(),
+        )
+        embed.set_thumbnail(url=interaction.user.display_avatar.url)
+        for a in answers:
+            embed.add_field(
+                name=f"ℹ️ {a['question']} :",
+                value=f"└ {a['answer'] or '-'}",
+                inline=False,
+            )
+        embed.set_footer(text=f"ID: {submission_id}")
+
+        target_channel = interaction.channel
+        review_channel_id = panel.get("review_channel_id")
+        if review_channel_id:
+            ch = interaction.guild.get_channel(review_channel_id)
+            if ch:
+                target_channel = ch
+
+        view = ApplyResultView(self.panel_id, submission_id)
+        result_msg = await target_channel.send(
+            content=f"{interaction.user.mention}",
+            embed=embed,
+            view=view,
+        )
+
+        pending_applications[submission_id] = {
+            "panel_id": self.panel_id,
+            "guild_id": interaction.guild.id,
+            "channel_id": target_channel.id,
+            "message_id": result_msg.id,
+            "user_id": interaction.user.id,
+            "answers": answers,
+            "status": "pending",
+        }
+        save_pending_applications(pending_applications)
+
+        await interaction.response.send_message(
+            "✅ ส่งใบสมัครเรียบร้อยแล้ว รอแอดมินตรวจสอบและอนุมัตินะครับ/คะ", ephemeral=True
+        )
+
+
+class ApplyOpenView(discord.ui.View):
+    """ปุ่ม 'สมัคร' ที่แปะอยู่ใต้ฟอร์มแนะนำตัว — กดแล้วเปิด modal คำถาม
+    ใช้ custom_id คงที่ (ผูกกับ panel_id) เพื่อให้ยังกดได้แม้บอทจะรีสตาร์ท
+    (ลงทะเบียนซ้ำใน on_ready ให้ทุกฟอร์มที่มีอยู่แล้ว)"""
+
+    def __init__(self, panel_id: str, label: str = "ยืนยันตัวตนตรงนี้น้า"):
+        super().__init__(timeout=None)
+        self.panel_id = panel_id
+        btn = discord.ui.Button(
+            label=label,
+            style=discord.ButtonStyle.success,
+            emoji="✅",
+            custom_id=f"apply_open:{panel_id}",
+        )
+        btn.callback = self.on_click
+        self.add_item(btn)
+
+    async def on_click(self, interaction: discord.Interaction):
+        panel = apply_panels.get(self.panel_id)
+        if not panel:
+            return await interaction.response.send_message(
+                "❌ ไม่พบฟอร์มนี้แล้ว (อาจถูกลบไปแล้ว)", ephemeral=True
+            )
+        await interaction.response.send_modal(
+            ApplicationModal(self.panel_id, panel["questions"])
+        )
+
+
+class ApplyResultView(discord.ui.View):
+    """ปุ่มอนุมัติ/ปฏิเสธใต้ใบสมัครของผู้ใช้ — กดได้เฉพาะแอดมิน/เจ้าของ/ผู้มี
+    approver_role ที่ตั้งไว้ตอนสร้างฟอร์มเท่านั้น ผู้ใช้อื่นกดแล้วจะถูกปฏิเสธ"""
+
+    def __init__(self, panel_id: str, submission_id: str):
+        super().__init__(timeout=None)
+        self.panel_id = panel_id
+        self.submission_id = submission_id
+
+        approve_btn = discord.ui.Button(
+            label="อนุมัติ", style=discord.ButtonStyle.success, emoji="✅",
+            custom_id=f"apply_approve:{submission_id}",
+        )
+        reject_btn = discord.ui.Button(
+            label="ปฏิเสธ", style=discord.ButtonStyle.danger, emoji="❌",
+            custom_id=f"apply_reject:{submission_id}",
+        )
+        approve_btn.callback = self.on_approve
+        reject_btn.callback = self.on_reject
+        self.add_item(approve_btn)
+        self.add_item(reject_btn)
+
+    async def _finish(self, interaction: discord.Interaction, approved: bool):
+        sub = pending_applications.get(self.submission_id)
+        if not sub or sub.get("status") != "pending":
+            return await interaction.response.send_message(
+                "ℹ️ ใบสมัครนี้ถูกดำเนินการไปแล้ว หรือไม่พบข้อมูล", ephemeral=True
+            )
+
+        panel = apply_panels.get(self.panel_id)
+        if not can_approve_application(interaction.user, panel):
+            return await interaction.response.send_message(
+                "❌ คุณไม่มีสิทธิ์กดปุ่มนี้ (เฉพาะแอดมิน/เจ้าของ หรือผู้มีสิทธิ์ที่กำหนดไว้เท่านั้น)",
+                ephemeral=True,
+            )
+
+        applicant = interaction.guild.get_member(sub["user_id"])
+        role_note = ""
+        if approved and panel:
+            role = interaction.guild.get_role(panel.get("role_id"))
+            if applicant and role:
+                try:
+                    await applicant.add_roles(role, reason=f"อนุมัติใบสมัครโดย {interaction.user}")
+                    role_note = f"\n🏷️ ได้รับ role **{role.name}** แล้ว"
+                except discord.Forbidden:
+                    role_note = "\n⚠️ ให้ role ไม่สำเร็จ (บอทไม่มีสิทธิ์ Manage Roles)"
+                except Exception as e:
+                    role_note = f"\n⚠️ เกิดข้อผิดพลาดตอนให้ role: {e}"
+
+        sub["status"] = "approved" if approved else "rejected"
+        sub["decided_by"] = interaction.user.id
+        pending_applications[self.submission_id] = sub
+        save_pending_applications(pending_applications)
+
+        old_embed = interaction.message.embeds[0] if interaction.message.embeds else discord.Embed()
+        old_embed.description = (
+            f"✅ ตรวจสอบเรียบร้อยแล้ว — อนุมัติโดย {interaction.user.mention}{role_note}"
+            if approved
+            else f"❌ ปฏิเสธใบสมัครแล้ว โดย {interaction.user.mention}"
+        )
+        old_embed.color = discord.Color.green() if approved else discord.Color.red()
+
+        for item in self.children:
+            item.disabled = True
+
+        await interaction.response.edit_message(embed=old_embed, view=self)
+
+        if LOG_CHANNEL_ID:
+            log_channel = bot.get_channel(LOG_CHANNEL_ID)
+            if log_channel:
+                await log_channel.send(
+                    f"{'✅' if approved else '❌'} **{'อนุมัติ' if approved else 'ปฏิเสธ'}ใบสมัคร**\n"
+                    f"👤 ผู้สมัคร: {applicant.mention if applicant else sub['user_id']}\n"
+                    f"🛡️ ดำเนินการโดย: {interaction.user.mention}"
+                )
+
+    async def on_approve(self, interaction: discord.Interaction):
+        await self._finish(interaction, approved=True)
+
+    async def on_reject(self, interaction: discord.Interaction):
+        await self._finish(interaction, approved=False)
+
+
+class PanelSetupModal(discord.ui.Modal, title="🎭 สร้างฟอร์มสมัครรับบทบาท"):
+    panel_title = discord.ui.TextInput(
+        label="หัวข้อฟอร์ม",
+        placeholder="เช่น แนะนำตัวกันด้วยค้าบ🎉",
+        default="แนะนำตัวกันด้วยค้าบ🎉",
+        max_length=100,
+    )
+    panel_desc = discord.ui.TextInput(
+        label="คำอธิบาย",
+        placeholder="เช่น introduce yourself🎉",
+        default="introduce yourself🎉",
+        required=False,
+        max_length=300,
+        style=discord.TextStyle.paragraph,
+    )
+    panel_questions = discord.ui.TextInput(
+        label="คำถาม (บรรทัดละ 1 ข้อ สูงสุด 5 ข้อ)",
+        default=(
+            "ชื่ออะไรค้าบ, Are your Nick name?\n"
+            "อายุเท่าไหร่ค้าบ, How old are you?\n"
+            "ชอบอะไรเป็นพิเศษ, what do you like?\n"
+            "ชอบทำอะไรเวลาว่าง, What your free time?\n"
+            "เพศอะไรค้าบ, What Gender?"
+        ),
+        style=discord.TextStyle.paragraph,
+        max_length=500,
+    )
+    button_label = discord.ui.TextInput(
+        label="ข้อความบนปุ่มสมัคร",
+        default="ยืนยันตัวตนตรงนี้น้า",
+        max_length=80,
+    )
+
+    def __init__(self, channel: discord.TextChannel, role: discord.Role,
+                 approver_role: "discord.Role | None", image_url: "str | None",
+                 review_channel: "discord.TextChannel | None"):
+        super().__init__()
+        self.target_channel = channel
+        self.role = role
+        self.approver_role = approver_role
+        self.image_url = image_url
+        self.review_channel = review_channel
+
+    async def on_submit(self, interaction: discord.Interaction):
+        questions = [q.strip() for q in self.panel_questions.value.split("\n") if q.strip()][:5]
+        if not questions:
+            return await interaction.response.send_message(
+                "❌ ต้องมีอย่างน้อย 1 คำถาม", ephemeral=True
+            )
+
+        panel_id = f"{interaction.guild.id}-{int(time.time())}"
+        apply_panels[panel_id] = {
+            "guild_id": interaction.guild.id,
+            "channel_id": self.target_channel.id,
+            "role_id": self.role.id,
+            "approver_role_id": self.approver_role.id if self.approver_role else None,
+            "review_channel_id": self.review_channel.id if self.review_channel else None,
+            "questions": questions,
+            "created_by": interaction.user.id,
+        }
+        save_apply_panels(apply_panels)
+
+        embed = discord.Embed(
+            description=f"**{self.panel_title.value}**\n{self.panel_desc.value}",
+            color=discord.Color.dark_grey(),
+        )
+        if self.image_url:
+            embed.set_image(url=self.image_url)
+
+        view = ApplyOpenView(panel_id, label=self.button_label.value.strip() or "สมัคร")
+        await self.target_channel.send(embed=embed, view=view)
+
+        await interaction.response.send_message(
+            f"✅ สร้างฟอร์มเรียบร้อยแล้วที่ {self.target_channel.mention}\n"
+            f"🆔 panel id: `{panel_id}`\n"
+            f"🏷️ role ที่จะได้รับเมื่ออนุมัติ: {self.role.mention}\n"
+            f"🛡️ ผู้มีสิทธิ์กดอนุมัติ/ปฏิเสธ: "
+            + (self.approver_role.mention if self.approver_role else "แอดมิน/เจ้าของเท่านั้น"),
+            ephemeral=True,
+        )
+
+
 # ===== VOICE SESSION TRACKING =====
 VOICE_TIME_FILE = "voice_time.json"
 
@@ -894,6 +1231,24 @@ async def on_ready():
         bot.loop.create_task(cleanup_spam_dicts())
     if not daily_study_post.is_running():
         daily_study_post.start()
+
+    # Re-register persistent views for the role-application system so the
+    # "apply" buttons and pending approve/reject buttons keep working after
+    # the bot restarts (custom_id encodes the panel/submission id, so a
+    # freshly-built view with the same custom_id picks the interaction back
+    # up even though it's a brand-new object).
+    for pid in list(apply_panels.keys()):
+        try:
+            bot.add_view(ApplyOpenView(pid))
+        except Exception as e:
+            print(f"ไม่สามารถลงทะเบียน ApplyOpenView ของ panel {pid}: {e}")
+    for sid, sub in list(pending_applications.items()):
+        if sub.get("status") == "pending":
+            try:
+                bot.add_view(ApplyResultView(sub["panel_id"], sid))
+            except Exception as e:
+                print(f"ไม่สามารถลงทะเบียน ApplyResultView ของใบสมัคร {sid}: {e}")
+
     print(f"Bot online: {bot.user}")
 
 
@@ -2316,6 +2671,100 @@ async def clearai(interaction: discord.Interaction):
         await interaction.response.send_message("🗑️ ล้างประวัติ AI ของคุณในห้องนี้แล้ว", ephemeral=True)
     else:
         await interaction.response.send_message("ℹ️ ไม่พบประวัติ AI ของคุณในห้องนี้", ephemeral=True)
+
+
+# ===== ROLE APPLICATION / VERIFICATION SLASH COMMANDS =====
+@bot.tree.command(name="setup_apply", description="สร้างฟอร์มสมัครรับบทบาท (เฉพาะแอดมินเซิร์ฟเวอร์/เจ้าของบอท)")
+@app_commands.describe(
+    channel="ห้องที่จะโพสต์ฟอร์มให้คนกดสมัคร",
+    role="role ที่จะมอบให้เมื่อใบสมัครถูกอนุมัติ",
+    approver_role="role ที่มีสิทธิ์กดอนุมัติ/ปฏิเสธใบสมัคร (ไม่ระบุ = แอดมิน/เจ้าของบอทเท่านั้น)",
+    review_channel="ห้องที่จะโพสต์ใบสมัครให้ตรวจ (ไม่ระบุ = โพสต์ในห้องเดียวกับที่กดสมัคร)",
+    image="รูปภาพประกอบฟอร์ม (ไม่บังคับ)",
+)
+async def setup_apply(
+    interaction: discord.Interaction,
+    channel: discord.TextChannel,
+    role: discord.Role,
+    approver_role: discord.Role = None,
+    review_channel: discord.TextChannel = None,
+    image: discord.Attachment = None,
+):
+    if not interaction.guild:
+        return await interaction.response.send_message("ใช้ได้เฉพาะในเซิร์ฟเวอร์", ephemeral=True)
+    if not can_manage_applications(interaction.user):
+        return await interaction.response.send_message(
+            "❌ เฉพาะแอดมินเซิร์ฟเวอร์หรือเจ้าของบอทเท่านั้นที่สร้างฟอร์มนี้ได้", ephemeral=True
+        )
+    if image and not (image.content_type or "").startswith("image/"):
+        return await interaction.response.send_message("❌ ไฟล์ที่แนบต้องเป็นรูปภาพเท่านั้น", ephemeral=True)
+
+    me = interaction.guild.me
+    if not channel.permissions_for(me).send_messages:
+        return await interaction.response.send_message(
+            f"❌ บอทส่งข้อความในห้อง {channel.mention} ไม่ได้", ephemeral=True
+        )
+    if not me.guild_permissions.manage_roles or me.top_role <= role:
+        return await interaction.response.send_message(
+            "❌ บอทไม่มีสิทธิ์ Manage Roles หรือ role ที่เลือกอยู่สูงกว่า/เท่ากับ role สูงสุดของบอท",
+            ephemeral=True,
+        )
+
+    modal = PanelSetupModal(
+        channel, role, approver_role, image.url if image else None, review_channel
+    )
+    await interaction.response.send_modal(modal)
+
+
+@bot.tree.command(name="list_apply", description="ดูรายการฟอร์มสมัครรับบทบาททั้งหมด (เฉพาะแอดมิน/เจ้าของ)")
+async def list_apply(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("ใช้ได้เฉพาะในเซิร์ฟเวอร์", ephemeral=True)
+    if not can_manage_applications(interaction.user):
+        return await interaction.response.send_message("❌ เฉพาะแอดมิน/เจ้าของเท่านั้น", ephemeral=True)
+
+    guild_panels = {pid: p for pid, p in apply_panels.items() if p["guild_id"] == interaction.guild.id}
+    if not guild_panels:
+        return await interaction.response.send_message("ℹ️ ยังไม่มีฟอร์มในเซิร์ฟเวอร์นี้", ephemeral=True)
+
+    lines = []
+    for pid, p in guild_panels.items():
+        ch = interaction.guild.get_channel(p["channel_id"])
+        role = interaction.guild.get_role(p["role_id"])
+        lines.append(
+            f"🆔 `{pid}` — ห้อง {ch.mention if ch else '?'} — role {role.mention if role else '?'}"
+        )
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+
+@bot.tree.command(name="delete_apply", description="ลบฟอร์มสมัครรับบทบาท (เฉพาะแอดมิน/เจ้าของ)")
+@app_commands.describe(panel_id="panel id ของฟอร์มที่จะลบ (ดูได้จาก /list_apply)")
+async def delete_apply(interaction: discord.Interaction, panel_id: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("ใช้ได้เฉพาะในเซิร์ฟเวอร์", ephemeral=True)
+    if not can_manage_applications(interaction.user):
+        return await interaction.response.send_message("❌ เฉพาะแอดมิน/เจ้าของเท่านั้น", ephemeral=True)
+    if panel_id not in apply_panels:
+        return await interaction.response.send_message("❌ ไม่พบ panel id นี้", ephemeral=True)
+    apply_panels.pop(panel_id, None)
+    save_apply_panels(apply_panels)
+    await interaction.response.send_message(
+        f"🗑️ ลบฟอร์ม `{panel_id}` แล้ว (ปุ่มเก่าที่โพสต์ไว้ในห้องจะกดไม่ได้อีกต่อไป)", ephemeral=True
+    )
+
+
+@delete_apply.autocomplete("panel_id")
+async def delete_apply_autocomplete(interaction: discord.Interaction, current: str):
+    if not interaction.guild:
+        return []
+    guild_panels = {pid: p for pid, p in apply_panels.items() if p["guild_id"] == interaction.guild.id}
+    result = []
+    for pid, p in guild_panels.items():
+        ch = interaction.guild.get_channel(p["channel_id"])
+        label = f"{pid} (#{ch.name if ch else '?'})"
+        if current.lower() in label.lower():
+            result.append(app_commands.Choice(name=label[:100], value=pid))
+    return result[:25]
 
 
 # ===== SLASH =====

@@ -884,7 +884,7 @@ async def generate_daily_study_text() -> tuple[str, str, str]:
     )
     resp = await asyncio.to_thread(
         groq_client_study.chat.completions.create,
-        model="llama-3.1-8b-instant",
+        model="openai/gpt-oss-20b",
         messages=[{"role": "user", "content": prompt}],
         max_tokens=300,
     )
@@ -1065,7 +1065,7 @@ async def _run_daily_generator(topic_list: list, tutor_desc: str, fallback_fence
     for _ in range(2):
         resp = await asyncio.to_thread(
             groq_client.chat.completions.create,
-            model="llama-3.1-8b-instant",
+            model="openai/gpt-oss-20b",
             messages=[{"role": "user", "content": prompt}],
             max_tokens=1200,
             temperature=0.3,
@@ -1593,7 +1593,7 @@ async def handle_ai_reply(message: discord.Message, ai_lang: str):
                     *history,
                     {"role": "user", "content": content_parts},
                 ]
-                model_name = "meta-llama/llama-4-scout-17b-16e-instruct"
+                model_name = "qwen/qwen3.6-27b"
                 history_text = (content_text.strip() + emoji_note + sticker_note + gif_note) or "[ส่งรูปภาพ]"
             else:
                 messages_payload = [
@@ -1605,7 +1605,11 @@ async def handle_ai_reply(message: discord.Message, ai_lang: str):
                 # the main reason replies got incoherent/weird once a
                 # conversation ran long — it just doesn't hold onto
                 # instructions and context as well as a bigger model does.
-                model_name = "llama-3.3-70b-versatile"
+                # NOTE: Groq deprecated the whole llama-3.x chat family
+                # (see console.groq.com/docs/deprecations). Switched to
+                # openai/gpt-oss-120b, their recommended replacement for
+                # llama-3.3-70b-versatile.
+                model_name = "openai/gpt-oss-120b"
                 # Store a short version in history instead of the raw
                 # user_text: user_text can include up to ~3000 chars of
                 # attached-file content (extra_text), and that used to sit in
